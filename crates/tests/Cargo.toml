@@ -3,6 +3,10 @@ name = "tests"
 version = "0.1.0"
 edition = "2021"
 
+# Upstream Namma Yatri suite. Not a workspace member: the DrHouse process
+# no longer exposes that API. Test the location index with
+# `cargo test -p location_tracking_service`.
+
 [lints.rust]
 unexpected_cfgs = "allow"
 

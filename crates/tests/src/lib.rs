@@ -6,5 +6,7 @@
     the GNU Affero General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
+//! Not part of the location-service workspace build. These modules import the removed Namma Yatri API and are not compiled here.
+
 pub mod location_tracking_service;
 pub mod stop_detection;
