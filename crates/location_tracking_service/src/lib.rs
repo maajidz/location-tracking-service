@@ -10,6 +10,13 @@
 #![deny(clippy::expect_used)]
 #![deny(clippy::panic)]
 
+pub mod config;
+pub mod error;
+pub mod h3cell;
+pub mod redis_store;
+pub mod state;
+pub mod validate;
+
 pub mod common;
 pub mod domain;
 pub mod drainer;

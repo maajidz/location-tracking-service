@@ -50,6 +50,8 @@ shared = { git = "https://github.com/nammayatri/shared-kernel-rs", rev = "54e041
 macros = { git = "https://github.com/nammayatri/shared-kernel-rs", rev = "7f890c5" }
 url = "2.5.4"
 geohash = "0.13.1"
+h3o = "0.6"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(test)'] }
