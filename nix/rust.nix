@@ -19,18 +19,13 @@
             SystemConfiguration
           ]) ++ [
           pkgs.libiconv
-          pkgs.openssl
-          pkgs.rdkafka
         ];
-        nativeBuildInputs = [
-          pkgs.pkg-config
-          pkgs.cmake
-        ];
+        nativeBuildInputs = [ ];
       };
       cargoArtifacts = craneLib.buildDepsOnly args;
       package = craneLib.buildPackage (args // {
         inherit cargoArtifacts;
-        doCheck = false; # FIXME: tests require services to be running
+        doCheck = true; # library tests do not need Redis
       });
 
       check = craneLib.cargoClippy (args // {

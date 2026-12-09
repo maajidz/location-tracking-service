@@ -11,12 +11,6 @@
           enable = true;
           port = 6380;
         };
-        services.redis."redis2" = {
-          enable = true;
-          port = 6381;
-        };
-        services.zookeeper."zookeeper1".enable = true;
-        services.apache-kafka."kafka1".enable = true;
       };
 
       # Flake outputs
