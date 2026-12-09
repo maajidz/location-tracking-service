@@ -10,6 +10,7 @@
 #![deny(clippy::expect_used)]
 #![deny(clippy::panic)]
 
+pub mod auth;
 pub mod config;
 pub mod error;
 pub mod h3cell;
