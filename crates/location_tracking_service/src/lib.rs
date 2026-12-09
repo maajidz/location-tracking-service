@@ -14,7 +14,9 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod h3cell;
+pub mod ingest;
 pub mod redis_store;
+pub mod snapshot;
 pub mod state;
 pub mod validate;
 
