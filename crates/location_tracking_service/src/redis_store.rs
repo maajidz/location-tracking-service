@@ -40,6 +40,20 @@ end
 return 0
 "#;
 
+const ROLLBACK_PRESENCE: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if raw == false then
+  redis.call('ZREM', KEYS[2], ARGV[2])
+  return 1
+end
+if raw == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('ZREM', KEYS[2], ARGV[2])
+  return 1
+end
+return 0
+"#;
+
 const HIT_RATE: &str = r#"
 redis.call('SET', KEYS[1], '0', 'EX', ARGV[1], 'NX')
 return redis.call('INCR', KEYS[1])
@@ -191,6 +205,40 @@ pub async fn put_presence_and_geo(
         .arg(presence.lat)
         .arg(doctor_id.to_string());
     let (_set, _added): (String, i64) = pipe.query_async(conn).await.map_err(redis_err)?;
+    Ok(())
+}
+
+/// True when this ingest still owns the presence string, or that string is already gone.
+/// A different payload belongs to a later ingest and must be left alone.
+pub fn claim_still_ours(stored: Option<&str>, written: &str) -> bool {
+    match stored {
+        None => true,
+        Some(raw) => raw == written,
+    }
+}
+
+/// Drops this ingest's presence key and GEO member when the touch did not store a heartbeat.
+/// Compares the raw JSON from `put_presence_and_geo` (`serde_json::to_string` of `StoredPresence`).
+/// Does not `EXPIRE` `drhouse:doctors:geo`.
+pub async fn rollback_presence_claim(
+    conn: &mut ConnectionManager,
+    doctor_id: Uuid,
+    written: &StoredPresence,
+) -> Result<(), AppError> {
+    let payload = serde_json::to_string(written).map_err(|err| {
+        tracing::error!(error = %err, "could not encode presence");
+        AppError::Internal
+    })?;
+    let _: i64 = redis::cmd("EVAL")
+        .arg(ROLLBACK_PRESENCE)
+        .arg(2)
+        .arg(presence_key(&doctor_id))
+        .arg(DOCTOR_GEO_KEY)
+        .arg(payload)
+        .arg(doctor_id.to_string())
+        .query_async(conn)
+        .await
+        .map_err(redis_err)?;
     Ok(())
 }
 
@@ -498,6 +546,13 @@ fn parse_json<T: for<'de> Deserialize<'de>>(raw: &str, label: &str) -> Option<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_touch_rolls_back_only_the_payload_this_ingest_wrote() {
+        assert!(claim_still_ours(None, "{\"lat\":1}"));
+        assert!(claim_still_ours(Some("{\"lat\":1}"), "{\"lat\":1}"));
+        assert!(!claim_still_ours(Some("{\"lat\":2}"), "{\"lat\":1}"));
+    }
 
     #[test]
     fn the_doctor_pool_is_a_single_geo_key() {
