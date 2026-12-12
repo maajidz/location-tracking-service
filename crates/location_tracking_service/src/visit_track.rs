@@ -167,13 +167,14 @@ fn spawn_visit_emit(state: &AppState, booking_id: Uuid, doctor_id: Uuid, sample:
     let internal_service_token = state.internal_service_token.clone();
     tokio::spawn(async move {
         let url = format!("{drhouse_api_url}/internal/v1/visit-location/emit");
+        let accuracy_m = (sample.accuracy_m.is_finite() && sample.accuracy_m > 0.0).then_some(sample.accuracy_m);
         let body = VisitEmitBody {
             booking_id,
             doctor_id,
             lat: sample.lat,
             lng: sample.lng,
             sampled_at: sample.captured_at,
-            accuracy_m: Some(sample.accuracy_m),
+            accuracy_m,
         };
         match http
             .post(url)
