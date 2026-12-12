@@ -13,10 +13,11 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::auth::{parse_bearer, resolve_doctor_id, service_tokens_match};
+use crate::auth::{parse_bearer, resolve_location_session, service_tokens_match, IngestMode};
 use crate::error::AppError;
 use crate::http::body::read_json_body;
 use crate::ingest::ingest_samples;
+use crate::visit_track::ingest_visit_samples;
 use crate::state::AppState;
 use crate::validate::{LocationSample, LocationSampleBody};
 
@@ -43,7 +44,7 @@ pub async fn post_location(
         .and_then(|value| value.to_str().ok());
     let token = parse_bearer(header)?;
     let mut conn = state.redis.clone();
-    let doctor_id = resolve_doctor_id(
+    let session = resolve_location_session(
         &mut conn,
         &token,
         &state.location_session_secret,
@@ -63,7 +64,13 @@ pub async fn post_location(
         )));
     }
     let samples = samples.into_iter().map(LocationSample::from).collect();
-    let accepted = ingest_samples(&state, doctor_id, samples).await?;
+    let accepted = match session.ingest_mode {
+        IngestMode::Visit => {
+            let booking_id = session.visit_booking_id.ok_or(AppError::Unauthorized)?;
+            ingest_visit_samples(&state, session.doctor_id, booking_id, samples).await?
+        }
+        IngestMode::Matching => ingest_samples(&state, session.doctor_id, samples).await?,
+    };
     Ok(HttpResponse::Ok().json(LocationAccepted { accepted }))
 }
 

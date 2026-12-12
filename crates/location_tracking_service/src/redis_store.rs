@@ -40,6 +40,20 @@ end
 return 0
 "#;
 
+const ROLLBACK_PRESENCE: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if raw == false then
+  redis.call('ZREM', KEYS[2], ARGV[2])
+  return 1
+end
+if raw == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('ZREM', KEYS[2], ARGV[2])
+  return 1
+end
+return 0
+"#;
+
 const HIT_RATE: &str = r#"
 redis.call('SET', KEYS[1], '0', 'EX', ARGV[1], 'NX')
 return redis.call('INCR', KEYS[1])
@@ -191,6 +205,40 @@ pub async fn put_presence_and_geo(
         .arg(presence.lat)
         .arg(doctor_id.to_string());
     let (_set, _added): (String, i64) = pipe.query_async(conn).await.map_err(redis_err)?;
+    Ok(())
+}
+
+/// True when this ingest still owns the presence string, or that string is already gone.
+/// A different payload belongs to a later ingest and must be left alone.
+pub fn claim_still_ours(stored: Option<&str>, written: &str) -> bool {
+    match stored {
+        None => true,
+        Some(raw) => raw == written,
+    }
+}
+
+/// Drops this ingest's presence key and GEO member when the touch did not store a heartbeat.
+/// Compares the raw JSON from `put_presence_and_geo` (`serde_json::to_string` of `StoredPresence`).
+/// Does not `EXPIRE` `drhouse:doctors:geo`.
+pub async fn rollback_presence_claim(
+    conn: &mut ConnectionManager,
+    doctor_id: Uuid,
+    written: &StoredPresence,
+) -> Result<(), AppError> {
+    let payload = serde_json::to_string(written).map_err(|err| {
+        tracing::error!(error = %err, "could not encode presence");
+        AppError::Internal
+    })?;
+    let _: i64 = redis::cmd("EVAL")
+        .arg(ROLLBACK_PRESENCE)
+        .arg(2)
+        .arg(presence_key(&doctor_id))
+        .arg(DOCTOR_GEO_KEY)
+        .arg(payload)
+        .arg(doctor_id.to_string())
+        .query_async(conn)
+        .await
+        .map_err(redis_err)?;
     Ok(())
 }
 
@@ -485,6 +533,104 @@ async fn remove_members(conn: &mut ConnectionManager, members: &[String]) -> Res
     u64::try_from(removed).map_err(|_| AppError::Internal)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisitDedupeState {
+    pub lat: f64,
+    pub lng: f64,
+    pub emitted_at_ms: i64,
+}
+
+pub fn visit_latest_key(booking_id: &Uuid) -> String {
+    format!("drhouse:booking:{booking_id}:visit:latest")
+}
+
+pub fn visit_dedupe_key(booking_id: &Uuid) -> String {
+    format!("drhouse:booking:{booking_id}:visit:dedupe")
+}
+
+pub fn doctor_active_visit_key(doctor_id: &Uuid) -> String {
+    format!("drhouse:doctor:{doctor_id}:visit:active_booking")
+}
+
+pub async fn get_visit_dedupe(
+    conn: &mut ConnectionManager,
+    booking_id: Uuid,
+) -> Result<Option<VisitDedupeState>, AppError> {
+    let rows: Vec<(String, String)> = redis::cmd("HGETALL")
+        .arg(visit_dedupe_key(&booking_id))
+        .query_async(conn)
+        .await
+        .map_err(redis_err)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut lat: Option<f64> = None;
+    let mut lng: Option<f64> = None;
+    let mut emitted_at_ms: Option<i64> = None;
+    for (field, value) in rows {
+        match field.as_str() {
+            "lat" => lat = value.parse().ok(),
+            "lng" => lng = value.parse().ok(),
+            "emitted_at_ms" => emitted_at_ms = value.parse().ok(),
+            _ => {}
+        }
+    }
+    match (lat, lng, emitted_at_ms) {
+        (Some(lat), Some(lng), Some(emitted_at_ms)) if lat.is_finite() && lng.is_finite() => {
+            Ok(Some(VisitDedupeState {
+                lat,
+                lng,
+                emitted_at_ms,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub async fn put_visit_emit(
+    conn: &mut ConnectionManager,
+    booking_id: Uuid,
+    doctor_id: Uuid,
+    sample: &crate::validate::LocationSample,
+    emitted_at_ms: i64,
+    ttl_sec: u64,
+) -> Result<(), AppError> {
+    let latest_key = visit_latest_key(&booking_id);
+    let dedupe_key = visit_dedupe_key(&booking_id);
+    let active_key = doctor_active_visit_key(&doctor_id);
+    let sampled_at = sample.captured_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut pipe = redis::pipe();
+    pipe.cmd("HSET")
+        .arg(&latest_key)
+        .arg("lat")
+        .arg(sample.lat)
+        .arg("lng")
+        .arg(sample.lng)
+        .arg("sampled_at")
+        .arg(&sampled_at)
+        .arg("doctor_id")
+        .arg(doctor_id.to_string())
+        .arg("accuracy_m")
+        .arg(sample.accuracy_m);
+    pipe.cmd("EXPIRE").arg(&latest_key).arg(ttl_sec);
+    pipe.cmd("HSET")
+        .arg(&dedupe_key)
+        .arg("lat")
+        .arg(sample.lat)
+        .arg("lng")
+        .arg(sample.lng)
+        .arg("emitted_at_ms")
+        .arg(emitted_at_ms);
+    pipe.cmd("EXPIRE").arg(&dedupe_key).arg(ttl_sec);
+    pipe.cmd("SET")
+        .arg(&active_key)
+        .arg(booking_id.to_string())
+        .arg("EX")
+        .arg(ttl_sec);
+    let _: () = pipe.query_async(conn).await.map_err(redis_err)?;
+    Ok(())
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(raw: &str, label: &str) -> Option<T> {
     match serde_json::from_str(raw) {
         Ok(value) => Some(value),
@@ -498,6 +644,13 @@ fn parse_json<T: for<'de> Deserialize<'de>>(raw: &str, label: &str) -> Option<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_touch_rolls_back_only_the_payload_this_ingest_wrote() {
+        assert!(claim_still_ours(None, "{\"lat\":1}"));
+        assert!(claim_still_ours(Some("{\"lat\":1}"), "{\"lat\":1}"));
+        assert!(!claim_still_ours(Some("{\"lat\":2}"), "{\"lat\":1}"));
+    }
 
     #[test]
     fn the_doctor_pool_is_a_single_geo_key() {

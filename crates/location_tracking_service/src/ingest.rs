@@ -27,6 +27,24 @@ struct WriteOutcome {
     accepted: usize,
     snapshot: Option<LocationSample>,
     persisted: bool,
+    written: Option<StoredPresence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostgresFreshnessPlan {
+    pub post_snapshot: bool,
+    pub touch_freshness: bool,
+}
+
+/// Redis refresh is the only path that calls the freshness touch.
+/// A due snapshot is posted first, while the doctor lock is still held.
+/// The touch does not write location_updated_at, so a newer captured_at can still land.
+/// This plan has no TTL argument. presence_ttl_sec stays 300.
+pub fn postgres_freshness_plan(redis_refreshed: bool, snapshot_due: bool) -> PostgresFreshnessPlan {
+    PostgresFreshnessPlan {
+        post_snapshot: redis_refreshed && snapshot_due,
+        touch_freshness: redis_refreshed,
+    }
 }
 
 pub async fn ingest_samples(
@@ -40,12 +58,41 @@ pub async fn ingest_samples(
     let mut conn = state.redis.clone();
     let lock = redis_store::acquire_lock(&mut conn, doctor_id).await?;
     let outcome = write_locked(state, &mut conn, doctor_id, &screened, &limits).await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Err(release_err) = redis_store::release_lock(&mut conn, lock).await {
+                tracing::warn!(%doctor_id, error = %release_err, "failed to release doctor lock");
+            }
+            return Err(err);
+        }
+    };
+    // Lock stays held so a second ingest cannot touch or snapshot until this one finishes.
+    // LOCK_TTL_MS stays 8000. The rollback below compares payloads if that TTL expires.
+    let plan = postgres_freshness_plan(outcome.persisted, outcome.snapshot.is_some());
+    if plan.post_snapshot {
+        if let Some(sample) = outcome.snapshot.as_ref() {
+            let _ = snapshot::post_presence_snapshot(state, doctor_id, sample).await;
+        }
+    }
+    if plan.touch_freshness {
+        let touch = snapshot::post_presence_freshness(state, doctor_id).await;
+        if !snapshot::keep_redis_presence(touch) {
+            if let Some(written) = outcome.written.as_ref() {
+                if let Err(err) =
+                    redis_store::rollback_presence_claim(&mut conn, doctor_id, written).await
+                {
+                    tracing::warn!(
+                        %doctor_id,
+                        error = %err,
+                        "failed to drop a presence claim whose freshness touch did not store a timestamp"
+                    );
+                }
+            }
+        }
+    }
     if let Err(err) = redis_store::release_lock(&mut conn, lock).await {
         tracing::warn!(%doctor_id, error = %err, "failed to release doctor lock");
-    }
-    let outcome = outcome?;
-    if let Some(sample) = outcome.snapshot {
-        let _ = snapshot::post_presence_snapshot(state, doctor_id, &sample).await;
     }
     if outcome.persisted {
         tracing::debug!(%doctor_id, accepted = outcome.accepted, "stored doctor location");
@@ -82,6 +129,7 @@ async fn write_locked(
             accepted: accepted.accepted,
             snapshot: None,
             persisted: false,
+            written: None,
         });
     }
     let h3 = h3_res7(accepted.latest.lat, accepted.latest.lng)?;
@@ -128,6 +176,7 @@ async fn write_locked(
         accepted: accepted.accepted,
         snapshot: due.then_some(accepted.latest),
         persisted: true,
+        written: Some(presence),
     })
 }
 
@@ -167,8 +216,25 @@ fn duration_secs(seconds: u64) -> i64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::postgres_freshness_plan;
     use super::sample_refreshes_presence;
     use chrono::{Duration, TimeZone, Utc};
+
+    #[test]
+    fn every_redis_refresh_touches_postgres_and_the_snapshot_stays_first() {
+        let quiet = postgres_freshness_plan(false, false);
+        assert!(!quiet.post_snapshot);
+        assert!(!quiet.touch_freshness);
+        let stale_capture = postgres_freshness_plan(false, true);
+        assert!(!stale_capture.post_snapshot);
+        assert!(!stale_capture.touch_freshness);
+        let between_snapshots = postgres_freshness_plan(true, false);
+        assert!(!between_snapshots.post_snapshot);
+        assert!(between_snapshots.touch_freshness);
+        let due = postgres_freshness_plan(true, true);
+        assert!(due.post_snapshot);
+        assert!(due.touch_freshness);
+    }
 
     fn now() -> chrono::DateTime<Utc> {
         Utc.timestamp_opt(1_700_000_000, 0).single().expect("time")

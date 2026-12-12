@@ -22,6 +22,7 @@ pub mod redis_store;
 pub mod snapshot;
 pub mod state;
 pub mod validate;
+pub mod visit_track;
 
 pub use http::configure;
 

@@ -35,7 +35,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::error::{redis_err, AppError};
-use crate::redis_store::{self, session_cache_key};
+use crate::redis_store::session_cache_key;
 
 /// Audience of a doctor location session minted by the API.
 pub const LOCATION_SESSION_AUDIENCE: &str = "location";
@@ -52,10 +52,19 @@ const MAX_SERVICE_TOKEN_LEN: usize = 512;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// How `POST /v1/location` routes a batch after JWT verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestMode {
+    Matching,
+    Visit,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSession {
     pub doctor_id: Uuid,
     pub expires_at_unix: i64,
+    pub ingest_mode: IngestMode,
+    pub visit_booking_id: Option<Uuid>,
 }
 
 pub fn parse_bearer(header: Option<&str>) -> Result<String, AppError> {
@@ -150,20 +159,55 @@ pub fn verify_location_session(
         tracing::debug!(reason = "lifetime", "rejected location session");
         return Err(AppError::InvalidToken);
     }
+    let ingest_mode = match payload.get("ingest_mode").and_then(Value::as_str) {
+        None | Some("matching") => IngestMode::Matching,
+        Some("visit") => IngestMode::Visit,
+        Some(_) => {
+            tracing::debug!(reason = "ingest_mode", "rejected location session");
+            return Err(AppError::InvalidToken);
+        }
+    };
+    let visit_booking_id = match payload.get("visit_booking_id") {
+        None => None,
+        Some(value) => {
+            let raw = value.as_str().ok_or(AppError::InvalidToken)?;
+            let id = Uuid::parse_str(raw).map_err(|_| AppError::InvalidToken)?;
+            if id.is_nil() {
+                return Err(AppError::InvalidToken);
+            }
+            Some(id)
+        }
+    };
+    match ingest_mode {
+        IngestMode::Visit => {
+            if visit_booking_id.is_none() {
+                tracing::debug!(reason = "visit_booking_id", "rejected visit location session");
+                return Err(AppError::Unauthorized);
+            }
+        }
+        IngestMode::Matching => {
+            if visit_booking_id.is_some() {
+                tracing::debug!(reason = "visit_booking_id", "rejected matching location session");
+                return Err(AppError::InvalidToken);
+            }
+        }
+    }
     Ok(VerifiedSession {
         doctor_id,
         expires_at_unix: exp,
+        ingest_mode,
+        visit_booking_id,
     })
 }
 
 /// Verify the JWT, then cache `token -> doctors.id` until the token's own exp.
-pub async fn resolve_doctor_id(
+pub async fn resolve_location_session(
     conn: &mut ConnectionManager,
     token: &str,
     secret: &str,
     now: DateTime<Utc>,
     max_ttl: Duration,
-) -> Result<Uuid, AppError> {
+) -> Result<VerifiedSession, AppError> {
     let verified = verify_location_session(token, secret, now, max_ttl)?;
     let ttl = verified.expires_at_unix.saturating_sub(now.timestamp());
     if ttl < 1 {
@@ -192,7 +236,20 @@ pub async fn resolve_doctor_id(
         .query_async(conn)
         .await
         .map_err(redis_err)?;
-    Ok(verified.doctor_id)
+    Ok(verified)
+}
+
+/// Same as [`resolve_location_session`], returning only the doctor id (matching path).
+pub async fn resolve_doctor_id(
+    conn: &mut ConnectionManager,
+    token: &str,
+    secret: &str,
+    now: DateTime<Utc>,
+    max_ttl: Duration,
+) -> Result<Uuid, AppError> {
+    Ok(resolve_location_session(conn, token, secret, now, max_ttl)
+        .await?
+        .doctor_id)
 }
 
 fn split_jwt(token: &str) -> Result<(&str, &str, &str), AppError> {
@@ -426,5 +483,49 @@ mod tests {
 
     fn base64_part(bytes: &[u8]) -> String {
         URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[test]
+    fn visit_mode_requires_booking_id() {
+        let header = base64_part(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = base64_part(
+            br#"{"sub":"11111111-1111-4111-8111-111111111111","aud":"location","purpose":"location_ingest","ingest_mode":"visit","iat":1999999880,"exp":2000000000}"#,
+        );
+        let signing_input = format!("{header}.{payload}");
+        let sig = hmac_sha256(SECRET.as_bytes(), signing_input.as_bytes()).expect("hmac");
+        let token = format!(
+            "{header}.{payload}.{}",
+            URL_SAFE_NO_PAD.encode(sig)
+        );
+        let err = verify_location_session(
+            &token,
+            SECRET,
+            at(2_000_000_000 - 120),
+            Duration::from_secs(900),
+        )
+        .expect_err("visit without booking");
+        assert!(matches!(err, AppError::Unauthorized));
+    }
+
+    #[test]
+    fn matching_mode_rejects_visit_booking_id() {
+        let header = base64_part(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = base64_part(
+            br#"{"sub":"11111111-1111-4111-8111-111111111111","aud":"location","purpose":"location_ingest","ingest_mode":"matching","visit_booking_id":"22222222-2222-4222-8222-222222222222","iat":1999999880,"exp":2000000000}"#,
+        );
+        let signing_input = format!("{header}.{payload}");
+        let sig = hmac_sha256(SECRET.as_bytes(), signing_input.as_bytes()).expect("hmac");
+        let token = format!(
+            "{header}.{payload}.{}",
+            URL_SAFE_NO_PAD.encode(sig)
+        );
+        let err = verify_location_session(
+            &token,
+            SECRET,
+            at(2_000_000_000 - 120),
+            Duration::from_secs(900),
+        )
+        .expect_err("matching with booking");
+        assert!(matches!(err, AppError::InvalidToken));
     }
 }
