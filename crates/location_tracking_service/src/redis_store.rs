@@ -533,6 +533,104 @@ async fn remove_members(conn: &mut ConnectionManager, members: &[String]) -> Res
     u64::try_from(removed).map_err(|_| AppError::Internal)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisitDedupeState {
+    pub lat: f64,
+    pub lng: f64,
+    pub emitted_at_ms: i64,
+}
+
+pub fn visit_latest_key(booking_id: &Uuid) -> String {
+    format!("drhouse:booking:{booking_id}:visit:latest")
+}
+
+pub fn visit_dedupe_key(booking_id: &Uuid) -> String {
+    format!("drhouse:booking:{booking_id}:visit:dedupe")
+}
+
+pub fn doctor_active_visit_key(doctor_id: &Uuid) -> String {
+    format!("drhouse:doctor:{doctor_id}:visit:active_booking")
+}
+
+pub async fn get_visit_dedupe(
+    conn: &mut ConnectionManager,
+    booking_id: Uuid,
+) -> Result<Option<VisitDedupeState>, AppError> {
+    let rows: Vec<(String, String)> = redis::cmd("HGETALL")
+        .arg(visit_dedupe_key(&booking_id))
+        .query_async(conn)
+        .await
+        .map_err(redis_err)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut lat: Option<f64> = None;
+    let mut lng: Option<f64> = None;
+    let mut emitted_at_ms: Option<i64> = None;
+    for (field, value) in rows {
+        match field.as_str() {
+            "lat" => lat = value.parse().ok(),
+            "lng" => lng = value.parse().ok(),
+            "emitted_at_ms" => emitted_at_ms = value.parse().ok(),
+            _ => {}
+        }
+    }
+    match (lat, lng, emitted_at_ms) {
+        (Some(lat), Some(lng), Some(emitted_at_ms)) if lat.is_finite() && lng.is_finite() => {
+            Ok(Some(VisitDedupeState {
+                lat,
+                lng,
+                emitted_at_ms,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub async fn put_visit_emit(
+    conn: &mut ConnectionManager,
+    booking_id: Uuid,
+    doctor_id: Uuid,
+    sample: &crate::validate::LocationSample,
+    emitted_at_ms: i64,
+    ttl_sec: u64,
+) -> Result<(), AppError> {
+    let latest_key = visit_latest_key(&booking_id);
+    let dedupe_key = visit_dedupe_key(&booking_id);
+    let active_key = doctor_active_visit_key(&doctor_id);
+    let sampled_at = sample.captured_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut pipe = redis::pipe();
+    pipe.cmd("HSET")
+        .arg(&latest_key)
+        .arg("lat")
+        .arg(sample.lat)
+        .arg("lng")
+        .arg(sample.lng)
+        .arg("sampled_at")
+        .arg(&sampled_at)
+        .arg("doctor_id")
+        .arg(doctor_id.to_string())
+        .arg("accuracy_m")
+        .arg(sample.accuracy_m);
+    pipe.cmd("EXPIRE").arg(&latest_key).arg(ttl_sec);
+    pipe.cmd("HSET")
+        .arg(&dedupe_key)
+        .arg("lat")
+        .arg(sample.lat)
+        .arg("lng")
+        .arg(sample.lng)
+        .arg("emitted_at_ms")
+        .arg(emitted_at_ms);
+    pipe.cmd("EXPIRE").arg(&dedupe_key).arg(ttl_sec);
+    pipe.cmd("SET")
+        .arg(&active_key)
+        .arg(booking_id.to_string())
+        .arg("EX")
+        .arg(ttl_sec);
+    let _: () = pipe.query_async(conn).await.map_err(redis_err)?;
+    Ok(())
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(raw: &str, label: &str) -> Option<T> {
     match serde_json::from_str(raw) {
         Ok(value) => Some(value),
